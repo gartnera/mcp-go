@@ -269,8 +269,8 @@ type MCPServer struct {
 	taskStart                    TaskStartFunc        // Per-request task choice for TaskSupportOptional tools (see WithTaskStart, WithTaskDecision)
 	activeTasks                  int                  // Current count of running (non-terminal) tasks
 	inflightCancels              sync.Map             // Maps request ID -> context.CancelFunc for in-flight requests
-	inputValidator               *inputSchemaValidator
-	outputValidator              *outputSchemaValidator
+	inputValidator               InputSchemaValidator
+	outputValidator              OutputSchemaValidator
 	strictInputSchemaDefault     bool
 	tracer                       tracing.Tracer
 	propagator                   tracing.Propagator
@@ -539,15 +539,21 @@ func WithRecovery() ServerOption {
 // actually accept. Enabling it is recommended for new servers and for any
 // server whose schemas are accurate.
 //
-// Tools whose input schemas cannot be compiled (malformed JSON Schema) are
-// silently skipped, so a single broken schema cannot block tool calls.
+// The validator is supplied by the caller so that package server does not
+// depend on a JSON Schema library. Use the JSON Schema implementation in the
+// schemavalidation subpackage:
+//
+//	server.WithInputSchemaValidation(schemavalidation.NewInputValidator())
+//
+// or its shorthand schemavalidation.WithInputSchemaValidation(). With that
+// implementation, tools whose input schemas cannot be compiled (malformed
+// JSON Schema) are silently skipped, so a single broken schema cannot block
+// tool calls. Passing nil disables input validation.
 //
 // [SEP-1303]: https://modelcontextprotocol.io/seps/1303-input-validation-errors-as-tool-execution-errors
-func WithInputSchemaValidation() ServerOption {
+func WithInputSchemaValidation(validator InputSchemaValidator) ServerOption {
 	return func(s *MCPServer) {
-		if s.inputValidator == nil {
-			s.inputValidator = newInputSchemaValidator()
-		}
+		s.inputValidator = validator
 	}
 }
 
@@ -585,20 +591,27 @@ func WithStrictInputSchemaDefault() ServerOption {
 // Enabling this option enforces that contract at runtime.
 //
 // Validation is skipped for results whose StructuredContent is nil and for
-// error results (IsError: true). Tools whose output schemas cannot be
-// compiled (malformed JSON Schema) are silently skipped, matching the
-// behaviour of WithInputSchemaValidation, so a single broken schema cannot
-// block tool calls.
+// error results (IsError: true).
+//
+// The validator is supplied by the caller so that package server does not
+// depend on a JSON Schema library. Use the JSON Schema implementation in the
+// schemavalidation subpackage:
+//
+//	server.WithOutputSchemaValidation(schemavalidation.NewOutputValidator())
+//
+// or its shorthand schemavalidation.WithOutputSchemaValidation(). With that
+// implementation, tools whose output schemas cannot be compiled (malformed
+// JSON Schema) are silently skipped, matching the behaviour of
+// WithInputSchemaValidation, so a single broken schema cannot block tool
+// calls. Passing nil disables output validation.
 //
 // This option is opt-in to preserve backwards compatibility with servers
 // whose hand-written output schemas may not perfectly describe the values
 // their handlers actually return. Enabling it is recommended for any server
 // whose schemas are accurate.
-func WithOutputSchemaValidation() ServerOption {
+func WithOutputSchemaValidation(validator OutputSchemaValidator) ServerOption {
 	return func(s *MCPServer) {
-		if s.outputValidator == nil {
-			s.outputValidator = newOutputSchemaValidator()
-		}
+		s.outputValidator = validator
 	}
 }
 
@@ -1287,8 +1300,7 @@ func (s *MCPServer) SetTools(tools ...ServerTool) {
 		s.toolHeaderBindings[name] = mcp.ExtractParamHeaderBindings(&entry.Tool)
 	}
 	s.toolsMu.Unlock()
-	s.inputValidator.invalidateAll()
-	s.outputValidator.invalidateAll()
+	s.invalidateSchemaValidators(true)
 
 	// When the list of available tools changes, servers that declared the listChanged capability SHOULD send a notification.
 	if s.capabilities.tools.listChanged {
@@ -1340,8 +1352,7 @@ func (s *MCPServer) DeleteTools(names ...string) {
 	// Drop any cached compiled input/output schemas for the removed tools so
 	// a tool re-added later under the same name does not reuse a stale
 	// compilation.
-	s.inputValidator.invalidate(names...)
-	s.outputValidator.invalidate(names...)
+	s.invalidateSchemaValidators(false, names...)
 
 	// When the list of available tools changes, servers that declared the listChanged capability SHOULD send a notification.
 	if exists && s.capabilities.tools != nil && s.capabilities.tools.listChanged {
@@ -2442,10 +2453,8 @@ func (s *MCPServer) handleToolCall(
 	// schema validation has been enabled via WithInputSchemaValidation. A
 	// validation failure is returned as a SEP-1303 tool execution error so the
 	// model receives feedback in its context window and can self-correct.
-	if s.inputValidator != nil {
-		if _, err := s.inputValidator.validate(tool.Tool, request.GetRawArguments()); err != nil {
-			return validationToolResult(err), nil
-		}
+	if err := s.validateToolInput(ctx, tool.Tool, request.GetRawArguments()); err != nil {
+		return validationToolResult(err), nil
 	}
 
 	finalHandler := tool.Handler
@@ -2495,10 +2504,8 @@ func (s *MCPServer) handleToolCall(
 	// WithOutputSchemaValidation. A validation failure is surfaced as a
 	// tool execution error so the client cannot silently receive a result
 	// that violates the declared contract.
-	if s.outputValidator != nil {
-		if _, vErr := s.outputValidator.validate(tool.Tool, result); vErr != nil {
-			return validationToolResult(vErr), nil
-		}
+	if vErr := s.validateToolOutput(ctx, tool.Tool, result.StructuredContent, result.RawStructuredContent, result.IsError); vErr != nil {
+		return validationToolResult(vErr), nil
 	}
 
 	return s.limitToolResult(result), nil
@@ -2698,11 +2705,9 @@ func (s *MCPServer) executeTaskTool(
 		return
 	}
 
-	if s.outputValidator != nil {
-		if _, vErr := s.outputValidator.validateCreateTaskResult(taskTool.Tool, result); vErr != nil {
-			s.completeTask(entry, validationToolResult(vErr), nil)
-			return
-		}
+	if vErr := s.validateToolOutput(ctx, taskTool.Tool, result.StructuredContent, nil, result.IsError); vErr != nil {
+		s.completeTask(entry, validationToolResult(vErr), nil)
+		return
 	}
 	// Apply size limiting via limitCreateTaskResult, then convert to
 	// *CallToolResult for storage. CreateTaskResult.Content/StructuredContent/IsError
@@ -2811,11 +2816,9 @@ func (s *MCPServer) executeRegularToolAsTask(
 	// WithOutputSchemaValidation is enabled. A validation failure replaces
 	// the result with a tool execution error so the bad payload never
 	// reaches the client via tasks/result.
-	if s.outputValidator != nil {
-		if _, vErr := s.outputValidator.validate(regularTool.Tool, result); vErr != nil {
-			s.completeTask(entry, validationToolResult(vErr), nil)
-			return
-		}
+	if vErr := s.validateToolOutput(ctx, regularTool.Tool, result.StructuredContent, result.RawStructuredContent, result.IsError); vErr != nil {
+		s.completeTask(entry, validationToolResult(vErr), nil)
+		return
 	}
 	s.completeTask(entry, s.limitToolResult(result), nil)
 }

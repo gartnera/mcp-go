@@ -1,4 +1,4 @@
-package server
+package schemavalidation
 
 import (
 	"context"
@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
 )
 
 // fakeListTool returns a tool that mirrors the kubernetes_list shape used in
@@ -31,7 +32,7 @@ func okHandler(_ context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, e
 	return mcp.NewToolResultText("ok"), nil
 }
 
-func callTool(t *testing.T, srv *MCPServer, toolName string, args any) mcp.JSONRPCMessage {
+func callTool(t *testing.T, srv *server.MCPServer, toolName string, args any) mcp.JSONRPCMessage {
 	t.Helper()
 	payload := map[string]any{
 		"jsonrpc": "2.0",
@@ -120,7 +121,7 @@ func TestInputSchemaValidation(t *testing.T) {
 
 	tests := []struct {
 		name              string
-		options           []ServerOption
+		options           []server.ServerOption
 		tool              mcp.Tool
 		args              map[string]any
 		wantSuccess       bool
@@ -144,28 +145,28 @@ func TestInputSchemaValidation(t *testing.T) {
 			// false, an unknown `cursor` parameter must surface as a tool
 			// execution error so the model can retry with `continue`.
 			name:            "strict schema rejects unknown property",
-			options:         []ServerOption{WithInputSchemaValidation()},
+			options:         []server.ServerOption{WithInputSchemaValidation()},
 			tool:            fakeListTool(),
 			args:            map[string]any{"resourceType": "pods", "cursor": "abc"},
 			wantErrContains: "cursor",
 		},
 		{
 			name:            "strict schema rejects missing required",
-			options:         []ServerOption{WithInputSchemaValidation()},
+			options:         []server.ServerOption{WithInputSchemaValidation()},
 			tool:            fakeListTool(),
 			args:            map[string]any{"continue": "abc"},
 			wantErrContains: "resourceType",
 		},
 		{
 			name:            "strict schema rejects wrong type",
-			options:         []ServerOption{WithInputSchemaValidation()},
+			options:         []server.ServerOption{WithInputSchemaValidation()},
 			tool:            fakeListTool(),
 			args:            map[string]any{"resourceType": 123},
 			wantErrContains: "resourceType",
 		},
 		{
 			name:              "valid call passes through to handler",
-			options:           []ServerOption{WithInputSchemaValidation()},
+			options:           []server.ServerOption{WithInputSchemaValidation()},
 			tool:              fakeListTool(),
 			args:              map[string]any{"resourceType": "pods", "continue": "abc"},
 			wantSuccess:       true,
@@ -176,7 +177,7 @@ func TestInputSchemaValidation(t *testing.T) {
 			// extras even with validation enabled. This preserves back-compat
 			// with permissive schemas the author chose deliberately.
 			name:              "permissive schema accepts extras",
-			options:           []ServerOption{WithInputSchemaValidation()},
+			options:           []server.ServerOption{WithInputSchemaValidation()},
 			tool:              permissiveTool,
 			args:              map[string]any{"name": "alice", "extra": "field"},
 			wantSuccess:       true,
@@ -186,7 +187,7 @@ func TestInputSchemaValidation(t *testing.T) {
 			// A schema that fails to compile must not block calls to the
 			// tool. The validator silently degrades and the handler runs.
 			name:              "malformed schema is silently skipped",
-			options:           []ServerOption{WithInputSchemaValidation()},
+			options:           []server.ServerOption{WithInputSchemaValidation()},
 			tool:              brokenSchemaTool,
 			args:              map[string]any{"anything": true},
 			wantSuccess:       true,
@@ -194,7 +195,7 @@ func TestInputSchemaValidation(t *testing.T) {
 		},
 		{
 			name:            "raw input schema participates in validation",
-			options:         []ServerOption{WithInputSchemaValidation()},
+			options:         []server.ServerOption{WithInputSchemaValidation()},
 			tool:            rawStrictTool,
 			args:            map[string]any{"name": "alice", "typo": 1},
 			wantErrContains: "typo",
@@ -203,7 +204,7 @@ func TestInputSchemaValidation(t *testing.T) {
 			// Tools with no input schema at all (effectively zero-arg tools)
 			// are unaffected: there is nothing to validate against.
 			name:              "tool without schema is unaffected",
-			options:           []ServerOption{WithInputSchemaValidation()},
+			options:           []server.ServerOption{WithInputSchemaValidation()},
 			tool:              noSchemaTool,
 			args:              map[string]any{"anything": "goes"},
 			wantSuccess:       true,
@@ -211,7 +212,7 @@ func TestInputSchemaValidation(t *testing.T) {
 		},
 		{
 			name:            "nested error message mentions field path",
-			options:         []ServerOption{WithInputSchemaValidation()},
+			options:         []server.ServerOption{WithInputSchemaValidation()},
 			tool:            nestedStrictTool,
 			args:            map[string]any{"filter": map[string]any{"label": "x", "extra": true}},
 			wantErrContains: "filter",
@@ -220,7 +221,7 @@ func TestInputSchemaValidation(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			srv := NewMCPServer("test", "1.0.0", tt.options...)
+			srv := server.NewMCPServer("test", "1.0.0", tt.options...)
 			handlerCalled := false
 			srv.AddTool(tt.tool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 				handlerCalled = true
@@ -244,7 +245,7 @@ func TestInputSchemaValidation(t *testing.T) {
 // the next call. The cache keys by name+digest, so a fresh schema produces a
 // fresh entry rather than colliding with the previous one.
 func TestInputSchemaValidation_RecompilesOnSchemaChange(t *testing.T) {
-	srv := NewMCPServer("test", "1.0.0", WithInputSchemaValidation())
+	srv := server.NewMCPServer("test", "1.0.0", WithInputSchemaValidation())
 	srv.AddTool(fakeListTool(), okHandler)
 
 	resp := callTool(t, srv, "kubernetes_list", map[string]any{
@@ -272,7 +273,8 @@ func TestInputSchemaValidation_RecompilesOnSchemaChange(t *testing.T) {
 // cache entry is gone. Without the warmup, the cache would be empty
 // regardless of whether DeleteTools invalidated it (compilation is lazy).
 func TestInputSchemaValidation_DeleteToolInvalidatesCache(t *testing.T) {
-	srv := NewMCPServer("test", "1.0.0", WithInputSchemaValidation())
+	v := NewInputValidator()
+	srv := server.NewMCPServer("test", "1.0.0", server.WithInputSchemaValidation(v))
 	srv.AddTool(fakeListTool(), okHandler)
 
 	resp := callTool(t, srv, "kubernetes_list", map[string]any{
@@ -280,10 +282,10 @@ func TestInputSchemaValidation_DeleteToolInvalidatesCache(t *testing.T) {
 		"continue":     "abc",
 	})
 	requireToolSuccess(t, resp)
-	require.Len(t, srv.inputValidator.cached, 1, "cache should be populated after a validated call")
+	require.Len(t, v.cached, 1, "cache should be populated after a validated call")
 
 	srv.DeleteTools("kubernetes_list")
-	require.Len(t, srv.inputValidator.cached, 0, "cache should be empty after DeleteTools")
+	require.Len(t, v.cached, 0, "cache should be empty after DeleteTools")
 }
 
 // TestInputSchemaValidation_CachesPerSchemaDigest is the regression test for
@@ -292,15 +294,16 @@ func TestInputSchemaValidation_DeleteToolInvalidatesCache(t *testing.T) {
 // session-scoped tools that shadow global tools don't thrash the cache on
 // alternating calls.
 func TestInputSchemaValidation_CachesPerSchemaDigest(t *testing.T) {
-	srv := NewMCPServer("test", "1.0.0", WithInputSchemaValidation())
+	v := NewInputValidator()
+	srv := server.NewMCPServer("test", "1.0.0", server.WithInputSchemaValidation(v))
 	srv.AddTool(fakeListTool(), okHandler)
-	_, err := srv.inputValidator.lookupOrCompile("kubernetes_list", []byte(`{"type":"object","additionalProperties":false}`))
+	_, err := v.lookupOrCompile("kubernetes_list", []byte(`{"type":"object","additionalProperties":false}`))
 	require.NoError(t, err)
-	_, err = srv.inputValidator.lookupOrCompile("kubernetes_list", []byte(`{"type":"object","additionalProperties":true}`))
+	_, err = v.lookupOrCompile("kubernetes_list", []byte(`{"type":"object","additionalProperties":true}`))
 	require.NoError(t, err)
 
-	require.Len(t, srv.inputValidator.cached, 1, "expected exactly one tool entry in the cache")
-	require.Len(t, srv.inputValidator.cached["kubernetes_list"], 2,
+	require.Len(t, v.cached, 1, "expected exactly one tool entry in the cache")
+	require.Len(t, v.cached["kubernetes_list"], 2,
 		"expected two compiled schema entries for the same tool name")
 }
 
@@ -309,7 +312,7 @@ func TestInputSchemaValidation_CachesPerSchemaDigest(t *testing.T) {
 // duplicates one of the table cases above with extra path-substring checks
 // that would clutter the table assertions.
 func TestInputSchemaValidation_NestedPathInError(t *testing.T) {
-	srv := NewMCPServer("test", "1.0.0", WithInputSchemaValidation())
+	srv := server.NewMCPServer("test", "1.0.0", WithInputSchemaValidation())
 	tool := mcp.Tool{
 		Name: "nested",
 		RawInputSchema: json.RawMessage(`{
@@ -344,7 +347,7 @@ func TestInputSchemaValidation_NestedPathInError(t *testing.T) {
 // messages render jsonschema ErrorKind values with named struct fields
 // instead of fmt %s fallback noise like %!s(int=0).
 func TestInputSchemaValidation_ErrorKindReadable(t *testing.T) {
-	srv := NewMCPServer("test", "1.0.0", WithInputSchemaValidation())
+	srv := server.NewMCPServer("test", "1.0.0", WithInputSchemaValidation())
 	tool := mcp.Tool{
 		Name: "validated",
 		RawInputSchema: json.RawMessage(`{
@@ -404,7 +407,7 @@ func TestInputSchemaValidation_ErrorKindReadable(t *testing.T) {
 }
 
 func TestInputSchemaValidation_PreservesLargeIntegerPrecision(t *testing.T) {
-	srv := NewMCPServer("test", "1.0.0", WithInputSchemaValidation())
+	srv := server.NewMCPServer("test", "1.0.0", WithInputSchemaValidation())
 	var handlerReceivedID int
 	tool := mcp.Tool{
 		Name: "check_even_id",

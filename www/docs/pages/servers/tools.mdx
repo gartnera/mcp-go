@@ -243,11 +243,21 @@ contract at runtime, opt in to output schema validation when constructing
 the server:
 
 ```go
+import "github.com/mark3labs/mcp-go/server/schemavalidation"
+
 s := server.NewMCPServer("Product Search", "1.0.0",
     server.WithToolCapabilities(false),
-    server.WithOutputSchemaValidation(), // reject results that don't match outputSchema
+    // reject results that don't match outputSchema
+    server.WithOutputSchemaValidation(schemavalidation.NewOutputValidator()),
 )
 ```
+
+The JSON Schema validator lives in the `server/schemavalidation` subpackage
+so that servers which never enable validation do not link a JSON Schema
+library. `schemavalidation.WithOutputSchemaValidation()` is shorthand for the
+option above, and `server.WithInputSchemaValidation` /
+`schemavalidation.NewInputValidator()` enable input validation the same way.
+Any implementation of `server.OutputSchemaValidator` can be passed instead.
 
 When enabled, every tool result whose `StructuredContent` does not conform
 to the declared `outputSchema` is replaced with a tool execution error

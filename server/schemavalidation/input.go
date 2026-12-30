@@ -1,8 +1,24 @@
-// Package server provides MCP (Model Context Protocol) server implementations.
-package server
+// Package schemavalidation provides JSON Schema validators for tool call
+// arguments and tool results, backed by github.com/santhosh-tekuri/jsonschema/v6.
+//
+// The validators live outside package server so that programs which never
+// enable schema validation do not link the jsonschema library, whose package
+// initialization compiles every supported metaschema. Enable validation by
+// passing a validator to the server options:
+//
+//	srv := server.NewMCPServer("name", "1.0.0",
+//		schemavalidation.WithInputSchemaValidation(),
+//		schemavalidation.WithOutputSchemaValidation(),
+//	)
+//
+// which is shorthand for
+// server.WithInputSchemaValidation(schemavalidation.NewInputValidator()) and
+// server.WithOutputSchemaValidation(schemavalidation.NewOutputValidator()).
+package schemavalidation
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -16,6 +32,7 @@ import (
 	"golang.org/x/text/message"
 
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
 )
 
 // compiledSchemaCache compiles and caches JSON Schema validators keyed by
@@ -111,34 +128,55 @@ func (c *compiledSchemaCache) lookupOrCompile(toolName string, schemaJSON []byte
 	return compiled, compileErr
 }
 
-// inputSchemaValidator validates tool call arguments against the tool's
-// declared input schema, reusing a compiledSchemaCache to amortize the
-// cost of JSON Schema compilation across calls.
-type inputSchemaValidator struct {
+// InputValidator validates tool call arguments against the tool's declared
+// input schema, reusing a compiled-schema cache to amortize the cost of JSON
+// Schema compilation across calls. It implements
+// [server.InputSchemaValidator] and is safe for concurrent use.
+type InputValidator struct {
 	*compiledSchemaCache
 }
 
-// newInputSchemaValidator returns a fresh validator with an empty cache.
-func newInputSchemaValidator() *inputSchemaValidator {
-	return &inputSchemaValidator{compiledSchemaCache: newCompiledSchemaCache()}
+var _ server.InputSchemaValidator = (*InputValidator)(nil)
+
+// NewInputValidator returns a fresh validator with an empty cache.
+func NewInputValidator() *InputValidator {
+	return &InputValidator{compiledSchemaCache: newCompiledSchemaCache()}
 }
 
-// invalidate drops cached compilations for the given tool names. The
-// receiver-level method preserves the historical nil-safety guarantee: a
-// nil *inputSchemaValidator is a valid no-op.
-func (v *inputSchemaValidator) invalidate(names ...string) {
+// WithInputSchemaValidation returns a server option that enables input
+// schema validation with a new [InputValidator]. It is shorthand for
+// server.WithInputSchemaValidation(NewInputValidator()).
+func WithInputSchemaValidation() server.ServerOption {
+	return server.WithInputSchemaValidation(NewInputValidator())
+}
+
+// InvalidateTools drops cached compilations for the given tool names. Safe
+// to call on a nil receiver.
+func (v *InputValidator) InvalidateTools(names ...string) {
 	if v == nil {
 		return
 	}
-	v.compiledSchemaCache.invalidate(names...)
+	v.invalidate(names...)
 }
 
-// invalidateAll drops the entire cache. Safe to call on a nil receiver.
-func (v *inputSchemaValidator) invalidateAll() {
+// InvalidateAllTools drops the entire cache. Safe to call on a nil receiver.
+func (v *InputValidator) InvalidateAllTools() {
 	if v == nil {
 		return
 	}
-	v.compiledSchemaCache.invalidateAll()
+	v.invalidateAll()
+}
+
+// ValidateToolInput validates raw arguments against the tool's input schema.
+// Tools without a usable input schema, and tools whose schema cannot be
+// compiled, are not validated and yield nil, so that broken schemas never
+// make tool calls fail unexpectedly.
+func (v *InputValidator) ValidateToolInput(_ context.Context, tool mcp.Tool, arguments any) error {
+	if v == nil {
+		return nil
+	}
+	_, err := v.validate(tool, arguments)
+	return err
 }
 
 // validate validates raw arguments against the tool's input schema. If the
@@ -146,7 +184,7 @@ func (v *inputSchemaValidator) invalidateAll() {
 // schemas never make tool calls fail unexpectedly. The boolean return reports
 // whether validation actually ran; the error is set only when validation ran
 // and the arguments did not satisfy the schema.
-func (v *inputSchemaValidator) validate(tool mcp.Tool, rawArgs any) (bool, error) {
+func (v *InputValidator) validate(tool mcp.Tool, rawArgs any) (bool, error) {
 	schemaJSON, ok := schemaJSONFor(tool)
 	if !ok {
 		return false, nil
@@ -299,12 +337,4 @@ func escapeJSONPointer(seg string) string {
 	seg = strings.ReplaceAll(seg, "~", "~0")
 	seg = strings.ReplaceAll(seg, "/", "~1")
 	return seg
-}
-
-// validationToolResult builds the SEP-1303 compliant tool execution error
-// surfaced when input schema validation fails. It uses the standard
-// NewToolResultError helper so validation failures are shaped identically
-// to errors produced by tool handlers themselves.
-func validationToolResult(err error) *mcp.CallToolResult {
-	return mcp.NewToolResultError(err.Error())
 }

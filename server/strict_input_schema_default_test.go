@@ -109,28 +109,6 @@ func TestStrictInputSchemaDefault_DisabledByDefault(t *testing.T) {
 	assert.Nil(t, stored.Tool.InputSchema.AdditionalProperties)
 }
 
-// TestStrictInputSchemaDefault_RejectsUnknownPropertyWithValidation is the
-// integration check: combined with WithInputSchemaValidation, the server
-// rejects an unknown property without per-tool WithSchemaAdditionalProperties
-// calls. This is the boilerplate-removal use case.
-func TestStrictInputSchemaDefault_RejectsUnknownPropertyWithValidation(t *testing.T) {
-	srv := NewMCPServer("test", "1.0.0",
-		WithStrictInputSchemaDefault(),
-		WithInputSchemaValidation(),
-	)
-	tool := mcp.NewTool("kubernetes_list",
-		mcp.WithString("resourceType", mcp.Required()),
-		mcp.WithString("continue"),
-	)
-	srv.AddTool(tool, okHandler)
-
-	resp := callTool(t, srv, "kubernetes_list", map[string]any{
-		"resourceType": "pods",
-		"cursor":       "abc",
-	})
-	requireToolErrorContaining(t, resp, "cursor")
-}
-
 // TestStrictInputSchemaDefault_DoesNotMutateCallerTool checks that the option
 // only affects the in-server copy of the tool. Callers who pass the same
 // mcp.Tool value to multiple servers must observe their original variable
